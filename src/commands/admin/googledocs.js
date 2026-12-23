@@ -9,8 +9,8 @@
 
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const googleDocs = require('../../utils/googleDocs');
-const { publishDoc, docLinkRow } = require('../../utils/docDelivery');
-const { testDoc } = require('../../utils/docTemplates');
+const { publishSheet, docLinkRow } = require('../../utils/docDelivery');
+const { testSheet } = require('../../utils/sheetTemplates');
 
 const SETUP = [
   '**Use your own Google account** (a free Gmail works; documents use your own Drive space):',
@@ -21,10 +21,23 @@ const SETUP = [
   '5. In Railway → Variables add `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_REFRESH_TOKEN`, then run `/googledocs test`',
 ].join('\n');
 
+// Commands that send Google Sheets and the file each one lives in. If the bot's copy lacks the
+// marker, that file is an OLDER version and the command will keep sending CSV.
+const SHEET_COMMANDS = [
+  ['blitzplan', 'src/commands/military/blitzplan.js'],
+  ['enemy', 'src/commands/intelligence/enemy.js'],
+  ['war', 'src/commands/military/war.js'],
+];
+function outdatedCommands(client) {
+  if (!client?.commands) return [];
+  return SHEET_COMMANDS.filter(([name]) => !client.commands.get(name)?.usesGoogleSheets);
+}
+const outdatedText = list => list.map(([n, f]) => `• \`/${n}\` is an **older version** — replace \`${f}\``).join('\n');
+
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('googledocs')
-    .setDescription('(Admin) Check the Google Docs connection used for bot documents')
+    .setDescription('(Admin) Check the Google connection used for bot spreadsheets and documents')
     .addSubcommand(sub => sub.setName('status').setDescription('Is Google Docs set up?'))
     .addSubcommand(sub => sub.setName('test').setDescription('Create a small test document and report any problem')),
 
@@ -41,7 +54,9 @@ module.exports = {
           `**Not set up yet** — ${d.reason}.\nUntil then the bot sends CSV files, exactly as before.\n\n**Setup (about 15 minutes, once):**\n${SETUP}`)] });
       }
       if (d.mode === 'oauth') {
-        return interaction.reply({ flags: 64, embeds: [embed.setColor(0x2ecc71).setDescription('Connected using **your own Google account**. Run `/googledocs test` to confirm it works.').addFields(
+        const old = outdatedCommands(interaction.client);
+        return interaction.reply({ flags: 64, embeds: [embed.setColor(old.length ? 0xf1c40f : 0x2ecc71).setDescription('Connected using **your own Google account**. Run `/googledocs test` to confirm it works.').addFields(
+          { name: 'Are the bot files up to date?', value: old.length ? `⚠️ These commands will keep sending CSV files until their file is replaced and the bot redeployed:\n${outdatedText(old)}` : '✅ `/blitzplan`, `/enemy view:members` and `/war` are the Google Sheets versions.' },
           { name: 'Where documents go', value: `A folder called **${d.folderName}** in your Google Drive (the bot makes it automatically; it can only see files it created itself)` },
           { name: 'Sharing', value: d.sharing === 'anyone' ? 'Anyone with the link can **view** (the link is what you share in Discord)' : 'Private (only people you share each document with)' },
         )] });
@@ -58,11 +73,13 @@ module.exports = {
       return interaction.reply({ flags: 64, content: `❌ Not set up — ${d.reason}.\n\n**Setup:**\n${SETUP}` });
     }
     await interaction.deferReply({ flags: 64 });
-    const doc = await publishDoc('PW Defence Bot — connection test', () => testDoc({ serverName: interaction.guild?.name || 'Your server' }));
+    const doc = await publishSheet('PW Defence Bot — connection test', () => testSheet({ serverName: interaction.guild?.name || 'Your server' }));
     if (!doc.ok) return interaction.editReply(`❌ Google said: **${doc.error}**\n\nRun \`/googledocs status\` to see the setup steps.`);
+    const old = outdatedCommands(interaction.client);
     return interaction.editReply({
-      content: `✅ **Google Docs works.** A test document was created${doc.sharing === 'anyone' && !doc.shared ? ' (but could not be shared — check the sign-in was approved for Google Drive)' : ''}. Open it to check the formatting:`,
-      components: [docLinkRow(doc.url, '📄 Open test document')],
+      content: `✅ **Google Sheets works.** A test spreadsheet was created${doc.sharing === 'anyone' && !doc.shared ? ' (but could not be shared — check the sign-in was approved for Google Drive)' : ''}. Open it to check the formatting:` +
+        (old.length ? `\n\n⚠️ **But some bot files are out of date, so these commands will still send CSV files:**\n${outdatedText(old)}\nReplace them, redeploy, then run this test again.` : '\n\n✅ The bot files are up to date — `/blitzplan generate` will now send a Google Sheet.'),
+      components: [docLinkRow(doc.url, '📊 Open test sheet')],
     });
   },
 };
