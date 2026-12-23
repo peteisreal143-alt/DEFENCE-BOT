@@ -20,6 +20,15 @@ async function publishDoc(title, buildHtml) {
   return googleDocs.createDocFromHtml(title, html);
 }
 
+// Same, for spreadsheets: buildXlsx() must return a Buffer (see sheetTemplates.js)
+async function publishSheet(title, buildXlsx) {
+  if (!googleDocs.isConfigured()) return { ok: false, notConfigured: true };
+  let buf;
+  try { buf = buildXlsx(); }
+  catch (err) { logger.error(`Spreadsheet template error (${title}): ${err.stack || err.message}`); return { ok: false, error: 'the spreadsheet could not be built' }; }
+  return googleDocs.createSheetFromXlsx(title, buf);
+}
+
 // A "📄 Open Google Doc" link button
 const docLinkRow = (url, label = '📄 Open Google Doc') => new ActionRowBuilder().addComponents(
   new ButtonBuilder().setLabel(label).setStyle(ButtonStyle.Link).setURL(url));
@@ -27,10 +36,11 @@ const docLinkRow = (url, label = '📄 Open Google Doc') => new ActionRowBuilder
 // Embed field describing the outcome (null when nothing to say)
 function docField(doc, { fallback = 'CSV file attached instead.' } = {}) {
   if (doc.ok) {
-    return { name: '📄 Google Doc', value: `[**Open the document**](${doc.url})` + (doc.sharing === 'anyone' && !doc.shared ? '\n⚠️ Created, but sharing failed — open it from the Drive folder and share it, or check the folder permissions.' : '') };
+    const sheet = doc.kind === 'sheet';
+    return { name: sheet ? '📊 Google Sheet' : '📄 Google Doc', value: `[**Open the ${sheet ? 'sheet' : 'document'}**](${doc.url})` + (doc.sharing === 'anyone' && !doc.shared ? '\n⚠️ Created, but sharing failed — open it from the Drive folder and share it, or check the folder permissions.' : '') };
   }
   if (doc.notConfigured) return null;
-  return { name: '⚠️ Google Doc unavailable', value: `${String(doc.error).slice(0, 900)}\n${fallback}` };
+  return { name: '⚠️ Google Sheet/Doc unavailable', value: `${String(doc.error).slice(0, 900)}\n${fallback}` };
 }
 
-module.exports = { publishDoc, docLinkRow, docField };
+module.exports = { publishDoc, publishSheet, docLinkRow, docField };
