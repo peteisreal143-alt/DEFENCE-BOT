@@ -20,10 +20,15 @@ const { createPlannedWarRoom } = require('../../systems/military/warRoomManager'
 const { overflowIds } = require('../../systems/military/warRoomCategories');
 const { syncGuildLinks } = require('../../systems/links/autoLink');
 const { sendPaged } = require('../../utils/buttonPager');
+const { publishSheet, docLinkRow, docField } = require('../../utils/docDelivery');
+const { blitzPlanSheet, blitzDraftSheet } = require('../../utils/sheetTemplates');
 const { paginateLines } = require('../../utils/embedPaging');
+const { checkPermission } = require('../../utils/permissions');
+const Model = require('../../systems/military/combatModel');
+const { revalidateDraft } = require('../../systems/military/blitzValidation');
 const logger = require('../../utils/logger');
 const {
-  fmt, buildByTargetCsv, buildByMemberCsv, buildTargetCards, paginate, describeProblems,
+  fmt, buildByTargetCsv, buildByMemberCsv, buildTargetCards, paginate, describeProblems, buildExplanations, clsEmoji,
 } = require('../../systems/military/blitzFormat');
 
 // Options used when a plan has to be (re)generated
@@ -46,6 +51,16 @@ function addPlanOptions(sub) {
     .addBooleanOption(opt =>
       opt.setName('include_beige')
         .setDescription('Also plan for enemies currently in beige (default: no — they cannot be declared on yet)')
+    )
+    .addStringOption(opt =>
+      opt.setName('min_quality')
+        .setDescription('Weakest matchup the planner may use (default: Acceptable). Weaker pairings are left unassigned')
+        .addChoices(
+          { name: 'Excellent only', value: 'EXCELLENT' },
+          { name: 'Good or better', value: 'GOOD' },
+          { name: 'Acceptable or better (default)', value: 'ACCEPTABLE' },
+          { name: 'Weak or better (fills more slots)', value: 'WEAK' },
+        )
     );
 }
 
@@ -53,6 +68,7 @@ const planOpts = interaction => ({
   attackers:    interaction.options.getInteger('attackers') || 3,
   maxPerMember: interaction.options.getInteger('max_per_member') || 5,
   includeBeige: interaction.options.getBoolean('include_beige') ?? false,
+  minQuality:   interaction.options.getString('min_quality') || 'ACCEPTABLE',
 });
 
 const enemyOpt = o => o.setName('enemy').setDescription('Which draft (enemy alliance). Blank = your most recent draft');
@@ -132,7 +148,7 @@ function renderTargetEntries(pairs, discordMap) {
   return store.groupByTarget(pairs).map((g, i) => {
     const lines = g.attackers.map((a, j) => {
       const linked = discordMap.get(a.id) || discordMap.get(String(a.id));
-      return `${j === g.attackers.length - 1 ? '└' : '├'} ${a.source === 'manual' ? '✏️ ' : ''}**${a.name}** · 🏙️ ${a.cities} · ⭐ ${sc(a.score)}${linked ? ` <@${linked}>` : ' ⚠️ not linked'}`;
+      return `${j === g.attackers.length - 1 ? '└' : '├'} ${a.source === 'manual' ? '✏️ ' : ''}**${a.name}** · 🏙️ ${a.cities} · ⭐ ${sc(a.score)}${a.matchClass ? ` · ${clsEmoji(a.matchClass)} ${a.matchClass}` : ''}${linked ? ` <@${linked}>` : ' ⚠️ not linked'}`;
     });
     return `**${g.target.order + 1}. [${g.target.name}](https://politicsandwar.com/nation/id=${g.target.id})** · 🏙️ ${g.target.cities} · ⭐ ${sc(g.target.score)} · ${g.attackers.length}/${store.MAX_ATTACKERS_PER_TARGET}\n${lines.join('\n')}`;
   });
@@ -140,21 +156,37 @@ function renderTargetEntries(pairs, discordMap) {
 function renderMemberEntries(pairs, discordMap) {
   return store.groupByAttacker(pairs).map(g => {
     const linked = discordMap.get(g.attacker.id) || discordMap.get(String(g.attacker.id));
-    const lines = g.targets.map((t, j) => `${j === g.targets.length - 1 ? '└' : '├'} ${t.source === 'manual' ? '✏️ ' : ''}${t.name} · 🏙️ ${t.cities} · ⭐ ${sc(t.score)}`);
+    const lines = g.targets.map((t, j) => `${j === g.targets.length - 1 ? '└' : '├'} ${t.source === 'manual' ? '✏️ ' : ''}${t.name} · 🏙️ ${t.cities} · ⭐ ${sc(t.score)}${t.matchClass ? ` · ${clsEmoji(t.matchClass)} ${t.matchClass}` : ''}`);
     return `**${g.attacker.name}** · 🏙️ ${g.attacker.cities} · ⭐ ${sc(g.attacker.score)}${linked ? ` <@${linked}>` : ' ⚠️ not linked'} — ${g.targets.length} target(s)\n${lines.join('\n')}`;
   });
 }
 
+// Recompute every pair's matchup from current data (after an edit); failures are not fatal
+async function refreshMatches(plan, ourAllianceId) {
+  try {
+    const [ours, enemy] = await Promise.all([getAllianceMembers(ourAllianceId), getAllianceMembers(plan.enemy_alliance_id)]);
+    const O = new Map(ours.map(n => [String(n.id), n])), E = new Map(enemy.map(n => [String(n.id), n]));
+    for (const p of store.getPairs(plan.id)) {
+      const a = O.get(String(p.attacker_id)), t = E.get(String(p.target_id));
+      if (!a || !t) continue;
+      const as = Model.assessMatchup(a, t), ex = Model.explainMatchup(a, t, as);
+      store.setMatch(plan.id, p.target_id, p.attacker_id, { class: as.class, index: as.index, summary: (ex.why.join(' ') + (ex.concerns.length ? ` Watch: ${ex.concerns.join(' ')}` : '')).trim() });
+    }
+  } catch (err) { logger.warn(`/blitzplan: could not refresh matchups: ${err.message}`); }
+}
+
 // What changed, shown after every edit
-function editEmbed(title, plan, pairs, targetIds) {
+function editEmbed(title, plan, pairs, targetIds, touched = null) {
   const s = store.summarize(pairs);
   const groups = store.groupByTarget(pairs).filter(g => targetIds.some(id => String(id) === String(g.target.id)));
   return new EmbedBuilder().setTitle(title).setColor(0x3498db)
-    .setDescription(groups.map(g => `**${g.target.name}** now: ${g.attackers.map(a => a.name).join(', ') || '_nobody_'}`).join('\n') || '_target now has no attackers_')
+    .setDescription((groups.map(g => `**${g.target.name}** now: ${g.attackers.map(a => `${a.name}${a.matchClass ? ` ${clsEmoji(a.matchClass)}` : ''}`).join(', ') || '_nobody_'}`).join('\n') || '_target now has no attackers_') +
+      (touched ? `\n${touched}` : ''))
     .setFooter({ text: `Draft #${plan.id} vs ${plan.enemy_alliance_name} · ${s.assignments} assignments · ${s.targets} targets · ${s.manual} hand-edited · /blitzplan view to review` });
 }
 
 module.exports = {
+  usesGoogleSheets: true,   // /googledocs status checks for this marker
   data: new SlashCommandBuilder()
     .setName('blitzplan')
     .setDescription('Smart blitz planning: generate a plan, edit it, then convert it into assignments and war rooms')
@@ -186,13 +218,15 @@ module.exports = {
       .addStringOption(o => attackerOpt(o))
       .addStringOption(o => o.setName('to').setDescription('New target — enemy nation name or ID').setRequired(true))
       .addStringOption(o => o.setName('from').setDescription('Which current target (only needed if they have several)'))
-      .addStringOption(enemyOpt))
+      .addStringOption(enemyOpt)
+      .addBooleanOption(o => o.setName('override').setDescription('(Government) exceed this plan\'s configured limits, up to the game limits')))
 
     .addSubcommand(sub => sub.setName('add')
       .setDescription('Add an attacker to an enemy target')
       .addStringOption(o => attackerOpt(o))
       .addStringOption(o => o.setName('target').setDescription('Enemy nation name or ID').setRequired(true))
-      .addStringOption(enemyOpt))
+      .addStringOption(enemyOpt)
+      .addBooleanOption(o => o.setName('override').setDescription('(Government) exceed this plan\'s configured limits, up to the game limits')))
 
     .addSubcommand(sub => sub.setName('remove')
       .setDescription('Take an attacker off a target')
@@ -204,11 +238,14 @@ module.exports = {
       .setDescription('Two attackers trade targets')
       .addStringOption(o => attackerOpt(o, 'First attacker'))
       .addStringOption(o => o.setName('with').setDescription('Second attacker').setRequired(true))
-      .addStringOption(enemyOpt))
+      .addStringOption(enemyOpt)
+      .addBooleanOption(o => o.setName('override').setDescription('(Government) exceed this plan\'s configured limits, up to the game limits')))
 
     .addSubcommand(sub => sub.setName('export')
-      .setDescription('Download the draft as it is now (CSV)')
-      .addStringOption(enemyOpt))
+      .setDescription('Get the draft as it is now — a Google Sheet link (or CSV)')
+      .addStringOption(enemyOpt)
+      .addStringOption(o => o.setName('format').setDescription('Default: Google Sheet when it is set up, otherwise CSV').addChoices(
+        { name: 'Google Sheet (link)', value: 'doc' }, { name: 'CSV file', value: 'csv' })))
 
     .addSubcommand(sub => addPlanOptions(
       sub.setName('convert')
@@ -255,7 +292,7 @@ module.exports = {
       let plan;
       try {
         plan = await planBlitz(interaction.guildId, guildRow.alliance_id, enemy.id, o.attackers,
-          { maxPerMember: o.maxPerMember, includeBeige: o.includeBeige });
+          { maxPerMember: o.maxPerMember, includeBeige: o.includeBeige, minQuality: o.minQuality });
       } catch (err) {
         return interaction.editReply(`❌ Failed to generate plan: ${err.message}`);
       }
@@ -284,9 +321,9 @@ module.exports = {
         .setTitle(`💥 Blitz Plan — vs ${enemy.name}`)
         .setColor(color)
         .setDescription(
-          `**${plan.attackersPerTarget} attacker(s) per enemy** · enemies ranked by threat (most dangerous first) · ` +
-          `strongest members go to the most dangerous enemies.\n` +
-          `📏 War range rule applied: targets must be **75%–250%** of the attacker's score.`
+          `**Up to ${plan.attackersPerTarget} attacker(s) per enemy** · enemies ranked by military danger · every pairing is checked against the ` +
+          `documented P&W rules (aircraft first, air superiority halves enemy tanks). Weak matchups are left unassigned.\n` +
+          `📏 War range: targets must be **75%–250%** of the attacker's score. _Matchup classes are a relative military assessment — not a win probability._`
         )
         .addFields(
           {
@@ -315,23 +352,40 @@ module.exports = {
         )
         .setTimestamp();
 
+      const cc = plan.classCounts || {};
+      summary.addFields({
+        name: '🧪 Matchup quality of the assignments',
+        value: ['EXCELLENT', 'GOOD', 'ACCEPTABLE', 'WEAK'].filter(c => cc[c]).map(c => `${clsEmoji(c)} ${c[0] + c.slice(1).toLowerCase()} **${cc[c]}**`).join(' · ') +
+               `\nQuality floor: **${plan.options.minQuality}** · max targets per member: **${plan.options.maxPerMember}**`,
+      });
       if (plan.unmatched.length > 0) {
         summary.addFields({
-          name: `⚠️ Enemies without a full team (${plan.unmatched.length})`,
-          value: describeProblems(plan, 5).slice(0, 1020),
+          name: `⚠️ Enemies without a full team (${plan.unmatched.length}) — and why`,
+          value: describeProblems(plan, 4).slice(0, 1020),
         });
       }
+      const why = buildExplanations(plan);
+      const extra = [
+        why.multi.length ? `🔁 **${why.multi.length}** strong hitter(s) cover several targets because nobody else suitable was free (see the document).` : '',
+        plan.unusedMembers.length ? `💤 **${plan.unusedMembers.length}** member(s) not deployed — e.g. ${why.unused[0].slice(0, 160)}` : '',
+        why.mapDropped.length ? `⏱️ ${why.mapDropped.length} assignment(s) dropped because the attacker's MAP could not cover them.` : '',
+      ].filter(Boolean).join('\n');
+      if (extra) summary.addFields({ name: '📝 Notes', value: extra.slice(0, 1020) });
       summary.setFooter({
         text: `Saved as draft #${planId} · Edit it: /blitzplan view · move · add · remove · swap · Then: /blitzplan convert blitz_name:"Operation X"`.slice(0, 2000),
       });
 
+      // The plan as a designed Google Doc (link). CSV files are the fallback when Google isn't set up / fails.
       const safe = (enemy.name || 'enemy').replace(/[^a-z0-9]/gi, '_').slice(0, 40);
-      const files = [
+      const doc = await publishSheet(`Blitz Plan vs ${enemy.name}`, () => blitzPlanSheet({ enemyName: enemy.name, enemyId: enemy.id, plan, discordMap, planId }));
+      const docInfo = docField(doc, { fallback: 'The CSV files are attached instead.' });
+      if (docInfo) summary.addFields(docInfo);
+      const files = doc.ok ? [] : [
         new AttachmentBuilder(Buffer.from(buildByTargetCsv(plan, discordMap), 'utf8'), { name: `blitz_${safe}_by_target.csv` }),
         new AttachmentBuilder(Buffer.from(buildByMemberCsv(plan, discordMap), 'utf8'), { name: `blitz_${safe}_by_member.csv` }),
       ];
 
-      await interaction.editReply({ content: '', embeds: [summary], files });
+      await interaction.editReply({ content: '', embeds: [summary], files, components: doc.ok ? [docLinkRow(doc.url, '📊 Open Blitz Plan Sheet')] : [] });
 
       // ── Target cards in Discord (full military for both sides) ──
       if (output === 'embed') {
@@ -381,6 +435,14 @@ module.exports = {
       if (r.error) return interaction.editReply(r.error);
       const { plan, pairs } = r.draft;
       const discordMap = buildNationToDiscordMap(interaction.guildId);
+
+      if ((interaction.options.getString('format') || 'doc') === 'doc') {
+        const doc = await publishSheet(`Blitz Plan draft vs ${plan.enemy_alliance_name}`, () => blitzDraftSheet({ plan, groups: store.groupByTarget(pairs), discordMap }));
+        if (doc.ok) {
+          return interaction.editReply({ content: `📄 Draft #${plan.id} vs **${plan.enemy_alliance_name}** — ${pairs.length} assignments (including your edits):`, components: [docLinkRow(doc.url, '📊 Open Blitz Plan Sheet')] });
+        }
+        if (!doc.notConfigured) await interaction.followUp({ content: `⚠️ Couldn't create the Google Doc: ${doc.error}\nHere is the CSV instead.` }).catch(() => {});
+      }
       const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const byTarget = ['Target,Target ID,Target Score,Target Cities,Attacker,Attacker ID,Attacker Score,Attacker Cities,Discord ID,Edited'];
       for (const p of pairs) byTarget.push([esc(p.target_name), p.target_id, Math.round(p.target_score), p.target_cities, esc(p.attacker_name), p.attacker_id,
@@ -398,7 +460,19 @@ module.exports = {
       const { plan } = r.draft;
       const pairs = r.draft.pairs;
       const fail = msg => interaction.editReply(`❌ ${msg}`);
-      const done = (title, ids) => interaction.editReply({ content: '', embeds: [editEmbed(title, plan, store.getPairs(plan.id), ids)] });
+      // Government/admin may deliberately exceed the plan's configured limits (never the game limits)
+      const override = interaction.options.getBoolean('override') === true;
+      if (override && !checkPermission(interaction, 'government')) return fail('Only government / admin roles can use `override` to exceed the limits this plan was generated with.');
+      const done = async (title, ids, keys = []) => {
+        await refreshMatches(plan, guildRow.alliance_id);
+        const fresh = store.getPairs(plan.id);
+        const minKey = plan.options?.minQuality || 'ACCEPTABLE';
+        const minTier = (Model.classByKey(minKey) || Model.classByKey('ACCEPTABLE')).tier;
+        const warn = keys.map(([t, a]) => fresh.find(p => String(p.target_id) === String(t) && String(p.attacker_id) === String(a)))
+          .filter(p => p && p.match_class && (Model.classByKey(p.match_class)?.tier ?? 9) < minTier)
+          .map(p => `⚠️ **${p.attacker_name} → ${p.target_name} is ${p.match_class}** — below this plan's ${minKey} floor. ${(p.match_reason || '').split('Watch:')[1]?.trim() || ''}`.trim()).join('\n');
+        return interaction.editReply({ content: '', embeds: [editEmbed(title, plan, fresh, ids, warn || null)] });
+      };
 
       try {
         if (sub === 'swap') {
@@ -406,8 +480,8 @@ module.exports = {
           const b = pickByInput(planAttackers(pairs), interaction.options.getString('with'), x => x.nation_name, x => x.id, 'attacker in the plan');
           if (a.error || b.error) return fail(a.error || b.error);
           const ta = pairs.find(p => p.attacker_id === a.item.id)?.target_id, tb = pairs.find(p => p.attacker_id === b.item.id)?.target_id;
-          const res = store.swapAttackers(plan.id, a.item.id, b.item.id);
-          return res.ok ? done(`🔄 Swapped ${a.item.nation_name} ↔ ${b.item.nation_name}`, [ta, tb]) : fail(res.error);
+          const res = store.swapAttackers(plan.id, a.item.id, b.item.id, { override });
+          return res.ok ? done(`🔄 Swapped ${a.item.nation_name} ↔ ${b.item.nation_name}`, [ta, tb], [[tb, a.item.id], [ta, b.item.id]]) : fail(res.error);
         }
 
         const att = await resolveAttacker(guildRow.alliance_id, pairs, interaction.options.getString('attacker'));
@@ -417,8 +491,8 @@ module.exports = {
         if (sub === 'add') {
           const tgt = await resolveTarget(plan, pairs, interaction.options.getString('target'));
           if (tgt.error) return fail(tgt.error);
-          const res = store.addPair(plan.id, tgt.item, attacker);
-          return res.ok ? done(`➕ Added ${attacker.nation_name} → ${tgt.item.nation_name}`, [tgt.item.id]) : fail(res.error);
+          const res = store.addPair(plan.id, tgt.item, attacker, { override });
+          return res.ok ? done(`➕ Added ${attacker.nation_name} → ${tgt.item.nation_name}`, [tgt.item.id], [[tgt.item.id, attacker.id]]) : fail(res.error);
         }
 
         if (sub === 'remove') {
@@ -433,8 +507,8 @@ module.exports = {
           if (pick.error) return fail(pick.error);
           const tgt = await resolveTarget(plan, pairs, interaction.options.getString('to'));
           if (tgt.error) return fail(tgt.error);
-          const res = store.movePair(plan.id, attacker.id, pick.pair.target_id, tgt.item);
-          return res.ok ? done(`↪️ Moved ${attacker.nation_name}: ${pick.pair.target_name} → ${tgt.item.nation_name}`, [pick.pair.target_id, tgt.item.id]) : fail(res.error);
+          const res = store.movePair(plan.id, attacker.id, pick.pair.target_id, tgt.item, { override });
+          return res.ok ? done(`↪️ Moved ${attacker.nation_name}: ${pick.pair.target_name} → ${tgt.item.nation_name}`, [pick.pair.target_id, tgt.item.id], [[tgt.item.id, attacker.id]]) : fail(res.error);
         }
       } catch (err) {
         logger.error(`/blitzplan ${sub} error: ${err.message}`);
@@ -465,7 +539,7 @@ module.exports = {
         await interaction.editReply(`⏳ No saved plan — planning against **${enemyInput}** first...`);
         const enemy = await resolveAlliance(enemyInput);
         try {
-          const plan = await planBlitz(interaction.guildId, guildRow.alliance_id, enemy.id, o.attackers, { maxPerMember: o.maxPerMember, includeBeige: o.includeBeige });
+          const plan = await planBlitz(interaction.guildId, guildRow.alliance_id, enemy.id, o.attackers, { maxPerMember: o.maxPerMember, includeBeige: o.includeBeige, minQuality: o.minQuality });
           if (plan.totalAssignments === 0) return interaction.editReply('❌ The plan has no assignments (nobody available or nobody in range).');
           store.saveDraft(interaction.guildId, { id: enemy.id, name: enemy.name }, plan, interaction.user.id);
         } catch (err) { return interaction.editReply(`❌ Failed to generate plan: ${err.message}`); }
@@ -473,6 +547,25 @@ module.exports = {
       }
       const { plan: planRow, pairs } = draft;
       if (pairs.length === 0) return interaction.editReply('❌ The draft has no assignments left to create.');
+
+      // 1b) verify the draft against LIVE data — a stale plan is never converted silently
+      await interaction.editReply('🔎 Verifying the plan against live nation data...');
+      let check;
+      try {
+        check = await revalidateDraft({ plan: planRow, pairs, ourAllianceId: guildRow.alliance_id });
+      } catch (err) {
+        return interaction.editReply(`❌ Could not verify the plan against live P&W data (${err.message}) — **nothing was converted**. Try again in a moment.`);
+      }
+      if (!check.ok) {
+        const shown = check.problems.slice(0, 12).map(x => `• **${x.pair.attacker_name} → ${x.pair.target_name}**: ${x.issues.join('; ')}`);
+        const more = check.problems.length > 12 ? `\n_...and ${check.problems.length - 12} more_` : '';
+        return interaction.editReply({ content: '', embeds: [new EmbedBuilder()
+          .setTitle('🛑 The plan is out of date — nothing was converted')
+          .setColor(0xe74c3c)
+          .setDescription(`**${check.problems.length}** of ${check.checked} pairings are no longer valid:\n${shown.join('\n')}${more}`.slice(0, 4000))
+          .addFields({ name: 'What to do', value: 'Fix them with `/blitzplan remove` · `move` · `swap`, then run `convert` again — or run `/blitzplan generate` for a fresh plan.' })
+          .setFooter({ text: `Draft #${planRow.id} · checked against live data just now` })] });
+      }
 
       // 2) link as many attackers as possible (nation pages -> Discord), best effort
       await interaction.editReply('🔗 Matching attackers to Discord accounts...');
@@ -587,6 +680,10 @@ module.exports = {
         )
         .setFooter({ text: `/blitz view ${blitzId} · /blitz ping ${blitzId} to alert members · /assign list` })
         .setTimestamp();
+      if (check.warnings.length) {
+        embed.addFields({ name: `ℹ️ ${check.warnings.length} pairing(s) have weakened since the plan was made`,
+          value: check.warnings.slice(0, 5).map(w => `• ${w.text}`).join('\n').slice(0, 1020) });
+      }
       if (unlinked.size > 0) {
         embed.addFields({
           name: `⚠️ ${unlinked.size} attacker(s) not linked to a Discord account`,

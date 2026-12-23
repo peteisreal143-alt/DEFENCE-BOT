@@ -6,6 +6,8 @@
 const { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder } = require('discord.js');
 const { queryOne } = require('../../utils/database');
 const { pwQuery, resolveNation } = require('../../utils/pwApi');
+const { publishSheet, docLinkRow, docField } = require('../../utils/docDelivery');
+const { warListSheet } = require('../../utils/sheetTemplates');
 const path = require('path');
 const fs   = require('fs');
 const os   = require('os');
@@ -33,6 +35,7 @@ function generateWarCSV(wars, isDefensive) {
 }
 
 module.exports = {
+  usesGoogleSheets: true,   // /googledocs status checks for this marker
   data: new SlashCommandBuilder()
     .setName('war')
     .setDescription('View and manage active wars involving your alliance')
@@ -97,6 +100,16 @@ module.exports = {
           { name: '☢️ Wars with Nukes', value: `${def.filter(w=>(w.attacker?.nukes||0)>0).length}`, inline: true },
           { name: '📄 Full Report', value: 'CSV attached below — open in Excel or Google Sheets.' },
         ).setTimestamp();
+      // Google Doc when set up (CSV below is the fallback)
+      const allianceName = def[0]?.defender?.alliance?.name || queryOne('SELECT alliance_name FROM guilds WHERE guild_id = ?', [interaction.guildId])?.alliance_name || 'Our alliance';
+      const doc = await publishSheet(`Defensive Wars — ${allianceName}`, () => warListSheet({ defensive: true, wars: def, allianceName }));
+      if (doc.ok) {
+        summaryEmbed.spliceFields(-1, 1, docField(doc));
+        return interaction.editReply({ content: '', embeds: [summaryEmbed], components: [docLinkRow(doc.url, '📊 Open War List Sheet')] });
+      }
+      const docNote = docField(doc, { fallback: 'CSV attached instead.' });
+      if (docNote) summaryEmbed.spliceFields(-1, 1, docNote);
+
       const csv = generateWarCSV(def, true);
       const tmp = path.join(os.tmpdir(), `def_wars_${Date.now()}.csv`);
       fs.writeFileSync(tmp, csv, 'utf8');
@@ -116,6 +129,16 @@ module.exports = {
           { name: '🏛️ Alliances Being Hit', value: targetAlliances.slice(0,10).join(', ')||'None' },
           { name: '📄 Full Report', value: 'CSV attached — open in Excel or Google Sheets.' },
         ).setTimestamp();
+      // Google Doc when set up (CSV below is the fallback)
+      const allianceName = off[0]?.attacker?.alliance?.name || queryOne('SELECT alliance_name FROM guilds WHERE guild_id = ?', [interaction.guildId])?.alliance_name || 'Our alliance';
+      const doc = await publishSheet(`Offensive Wars — ${allianceName}`, () => warListSheet({ defensive: false, wars: off, allianceName }));
+      if (doc.ok) {
+        summaryEmbed.spliceFields(-1, 1, docField(doc));
+        return interaction.editReply({ content: '', embeds: [summaryEmbed], components: [docLinkRow(doc.url, '📊 Open War List Sheet')] });
+      }
+      const docNote = docField(doc, { fallback: 'CSV attached instead.' });
+      if (docNote) summaryEmbed.spliceFields(-1, 1, docNote);
+
       const csv = generateWarCSV(off, false);
       const tmp = path.join(os.tmpdir(), `off_wars_${Date.now()}.csv`);
       fs.writeFileSync(tmp, csv, 'utf8');
