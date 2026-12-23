@@ -370,7 +370,7 @@ function buildPlan(ourMembers, enemyMembers, attackersPerTarget = 3, options = {
       why = targetsOf.slice(1).map(x => {
         const alt = cand.get(x.t.id).find(c => c.ok && c.a.id !== p.id && !x.t.assignedIds.has(c.a.id) && c.a.load < c.a.cap);
         return alt
-          ? `${x.t.nation_name}: also covered because no other free hitter beats ${alt.as.class} there (${x.as.class} here)`
+          ? `${x.t.nation_name}: also covered by ${p.nation_name} (${x.as.class}) as part of the best overall allocation; the next-best free hitter there would be ${alt.a.nation_name} (${alt.as.class})`
           : `${x.t.nation_name}: no other suitable hitter in range, so ${p.nation_name} also covers it (${x.as.class})`;
       }).join('; ');
     }
