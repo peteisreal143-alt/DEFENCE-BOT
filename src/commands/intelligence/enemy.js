@@ -7,11 +7,14 @@ const { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder } = require('discor
 const { resolveAlliance, getAllianceMembers } = require('../../utils/pwApi');
 const { calculateNationReadiness, getReadinessWeights, readinessEmoji, PER_CITY } = require('../../utils/mmrCalculator');
 const { buildAllianceReport, buildStatusEmbed } = require('../../systems/intelligence/militaryMonitor');
+const { publishSheet, docLinkRow, docField } = require('../../utils/docDelivery');
+const { enemyMembersSheet } = require('../../utils/sheetTemplates');
 const path = require('path');
 const fs   = require('fs');
 const os   = require('os');
 
 module.exports = {
+  usesGoogleSheets: true,   // /googledocs status checks for this marker
   data: new SlashCommandBuilder()
     .setName('enemy')
     .setDescription('Deep intelligence profile of any alliance')
@@ -171,6 +174,21 @@ module.exports = {
 
     // ── FULL MEMBER LIST (CSV) ───────────────────────────────
     if (view === 'members') {
+      // A designed Google Sheet when Google is set up; otherwise the CSV below (also the fallback if Google fails)
+      const doc = await publishSheet(`${alliance.name} — Member Intelligence`, () => enemyMembersSheet({ allianceName: alliance.name, allianceId: alliance.id, members }));
+      if (doc.ok) {
+        const docEmbed = new EmbedBuilder().setTitle(`📋 ${alliance.name} — Full Member List`).setColor(0x3498db)
+          .setDescription(`**${members.length} members** — formatted for easy reading.`)
+          .addFields(
+            { name: '👥 Total Members', value: `${members.length}`, inline: true },
+            { name: '⭐ Total Score', value: Math.round(totals.score).toLocaleString(), inline: true },
+            { name: '☢️ Total Nukes', value: `${totals.nukes}`, inline: true },
+            docField(doc))
+          .setTimestamp();
+        return interaction.editReply({ content: '', embeds: [docEmbed], components: [docLinkRow(doc.url, '📊 Open Member Sheet')] });
+      }
+      const docNote = docField(doc, { fallback: 'CSV attached instead.' });
+
       const headers = ['Nation', 'Nation ID', 'Score', 'Cities', 'Soldiers', 'Tanks', 'Aircraft', 'Ships', 'Missiles', 'Nukes', 'Spies', 'Off Wars', 'Def Wars', 'Beige Turns', 'Vacation', 'Profile Link'];
       const rows = members.map(m => [
         m.nation_name || '',
@@ -210,6 +228,7 @@ module.exports = {
           { name: '☢️ Total Nukes', value: `${totals.nukes}`, inline: true },
         )
         .setTimestamp();
+      if (docNote) summaryEmbed.addFields(docNote);
 
       await interaction.editReply({ content: '', embeds: [summaryEmbed], files: [attachment] });
       setTimeout(() => { try { fs.unlinkSync(tmpFile); } catch {} }, 10000);
